@@ -1,0 +1,32 @@
+# =============================================================================
+# Dockerfile.producer — Commit Log Producer CLI
+#
+# Stage 1 builds the shaded, runnable producer jar.
+# Stage 2 provides a slim JRE runtime exposing the `producer` command.
+# =============================================================================
+
+# ---- Stage 1: build --------------------------------------------------------
+FROM maven:3.9-eclipse-temurin-17 AS build
+WORKDIR /workspace
+COPY producer/pom.xml ./pom.xml
+RUN mvn -q -B dependency:go-offline || true
+COPY producer/src ./src
+RUN mvn -q -B package -DskipTests
+
+# ---- Stage 2: runtime ------------------------------------------------------
+FROM eclipse-temurin:17-jre
+
+WORKDIR /opt/producer
+COPY --from=build /workspace/target/commit-log-producer.jar /opt/producer/commit-log-producer.jar
+
+# Provide a `producer` command so `producer --count N` works verbatim.
+RUN printf '#!/usr/bin/env bash\nexec java -jar /opt/producer/commit-log-producer.jar "$@"\n' \
+      > /usr/local/bin/producer \
+    && chmod +x /usr/local/bin/producer
+
+ENV KAFKA_BOOTSTRAP_SERVERS=primary-kafka:19092
+ENV KAFKA_TOPIC=commit-log
+ENV PRODUCER_SOURCE=primary
+
+ENTRYPOINT ["producer"]
+CMD ["--help"]

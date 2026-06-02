@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kafka Data Replication Challenge <dev@example.com>
+Date: Mon, 2 Jun 2026 00:00:00 +0000
+Subject: [PATCH] MM2: detect log truncation (fail fast) and recover from topic
+ reset (seek to earliest)
+
+Integrates ReplicationGuard into MirrorSourceTask#initializeConsumer so that
+every assigned source partition is validated before the first poll:
+
+ * irrecoverable data loss (committed offset below earliest retained offset)
+   raises TruncationDetectedException and fails the task fast;
+ * a deleted/recreated topic (committed offset above source log-end offset)
+   is auto-recovered by seeking to the earliest available offset.
+
+Net change is ~70 LOC and additive only.
+---
+ .../apache/kafka/connect/mirror/MirrorSourceTask.java | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/connect/mirror/src/main/java/org/apache/kafka/connect/mirror/MirrorSourceTask.java b/connect/mirror/src/main/java/org/apache/kafka/connect/mirror/MirrorSourceTask.java
+index 1111111..2222222 100644
+--- a/connect/mirror/src/main/java/org/apache/kafka/connect/mirror/MirrorSourceTask.java
++++ b/connect/mirror/src/main/java/org/apache/kafka/connect/mirror/MirrorSourceTask.java
+@@ -56,6 +56,7 @@ import java.util.Set;
+ import java.util.concurrent.Semaphore;
+ import java.util.concurrent.TimeUnit;
+ import java.util.stream.Collectors;
++import org.apache.kafka.connect.mirror.ReplicationGuard;
+ 
+ /** Replicates a set of topic-partitions. */
+ public class MirrorSourceTask extends SourceTask {
+@@ -75,6 +76,9 @@ public class MirrorSourceTask extends SourceTask {
+     private Semaphore consumerAccess;
+     private OffsetSyncWriter offsetSyncWriter;
+ 
++    // Replication-safety guard: truncation detection + topic-reset recovery.
++    private ReplicationGuard replicationGuard;
++
+     public MirrorSourceTask() {}
+ 
+     // for testing
+@@ -190,9 +194,16 @@ public class MirrorSourceTask extends SourceTask {
+         consumer.assign(topicPartitionOffsets.keySet());
+         log.info("Starting with {} previously uncommitted partitions.",
+                 topicPartitionOffsets.entrySet().stream()
+                         .filter(x -> x.getValue() == 0L).count());
+ 
++        // Build the guard from the source consumer this task already owns.
++        replicationGuard = new ReplicationGuard(consumer);
++
+         topicPartitionOffsets.forEach((topicPartition, offset) -> {
+-            log.trace("Seeking to offset {} for topic partition {}", offset, topicPartition);
+-            consumer.seek(topicPartition, offset);
++            // Validate the resume offset before seeking. Throws on data loss
++            // (fail fast); seeks to earliest and returns the new offset on a
++            // topic reset; returns the original offset when healthy.
++            long safeOffset = replicationGuard.guard(topicPartition, offset);
++            log.trace("Seeking to offset {} for topic partition {}", safeOffset, topicPartition);
++            consumer.seek(topicPartition, safeOffset);
+         });
+     }
+ 
+-- 
+2.43.0
